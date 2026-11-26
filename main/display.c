@@ -216,7 +216,7 @@ fail:
     return ret;
 }
 
-esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_end)
+esp_err_t touch8_display_draw(const uint8_t *framebuffer, unsigned x_start, unsigned x_end)
 {
     if (panel_bus == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -235,15 +235,14 @@ esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_e
     // The panel's GRAM is portrait: one packet is one 60-pixel panel row.
     uint32_t words[PIXEL_PACKET_WORDS] = {0};
     uint8_t *packet = (uint8_t *)words;
-    // Start the write with a full row of RGB data at the window origin.
+    // Start the write with a full row of pixel data at the window origin.
     packet[0] = WRITE_MEMORY_START;
+    // USB DFR and the panel use the same byte order within each pixel.
     for (unsigned x = x_start; x < x_end; ++x) {
-        if (bgr != NULL) {
+        if (framebuffer != NULL) {
             for (unsigned y = 0; y < DFR_HEIGHT; ++y) {
-                const uint8_t *pixel = bgr + y * DFR_STRIDE + x * 3;
-                packet[1 + y * 3] = pixel[2];
-                packet[2 + y * 3] = pixel[1];
-                packet[3 + y * 3] = pixel[0];
+                const uint8_t *pixel = framebuffer + y * DFR_STRIDE + x * 3;
+                memcpy(packet + 1 + y * 3, pixel, 3);
             }
         }
         ESP_RETURN_ON_ERROR(write_long_packet(words, PIXEL_PACKET_BYTES), TAG, "write panel row %u", x);
