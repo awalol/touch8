@@ -21,6 +21,7 @@ enum {
     GET_ADDRESS_MODE = 0x0b,
     SET_ADDRESS_MODE = 0x36,
     WRITE_MEMORY_START = 0x2c,
+    WRITE_MEMORY_CONTINUE = 0x3c,
     PANEL_COLUMN_REVERSE = 1 << 6,
     PIXEL_PACKET_BYTES = 1 + DFR_HEIGHT * 3,
     PIXEL_PACKET_WORDS = (PIXEL_PACKET_BYTES + sizeof(uint32_t) - 1) / sizeof(uint32_t),
@@ -95,16 +96,13 @@ static esp_err_t write_command(const uint8_t *packet, uint16_t len)
     return ret;
 }
 
-static esp_err_t begin_write(unsigned x_start, unsigned x_end)
+static esp_err_t set_write_window(unsigned x_start, unsigned x_end)
 {
     // The mounted display's x axis maps to the native GRAM page address.
     unsigned last = x_end - 1;
     const uint8_t page_window[] = {0x2b, x_start >> 8, x_start & 0xff, last >> 8, last & 0xff};
-    const uint8_t start[] = {WRITE_MEMORY_START, 0xff};
     ESP_RETURN_ON_ERROR(write_command(column_window, sizeof(column_window)), TAG, "set column window");
-    ESP_RETURN_ON_ERROR(write_command(page_window, sizeof(page_window)), TAG, "set page window");
-    ESP_RETURN_ON_ERROR(write_command(start, sizeof(start)), TAG, "start GRAM write");
-    return wait_tx_empty();
+    return write_command(page_window, sizeof(page_window));
 }
 
 static esp_err_t reset_panel(void)
@@ -151,14 +149,16 @@ static esp_err_t init_panel(void)
     mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
 
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
-        if (commands[i].data[0] == WRITE_MEMORY_START) {
-            ESP_RETURN_ON_ERROR(begin_write(0, DFR_WIDTH), TAG, "set initial panel window");
-        } else {
-            ESP_RETURN_ON_ERROR(write_command(commands[i].data, commands[i].len), TAG,
-                                "send panel command %02x", commands[i].data[0]);
+        bool initial_window = commands[i].data[0] == WRITE_MEMORY_START;
+        if (initial_window) {
+            ESP_RETURN_ON_ERROR(set_write_window(0, DFR_WIDTH), TAG, "set initial panel window");
+        }
+        ESP_RETURN_ON_ERROR(write_command(commands[i].data, commands[i].len), TAG,
+                            "send panel command %02x", commands[i].data[0]);
+        if (initial_window || commands[i].delay_ms) {
+            ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "wait for panel command");
         }
         if (commands[i].delay_ms) {
-            ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "wait for panel command");
             vTaskDelay(pdMS_TO_TICKS(commands[i].delay_ms));
         }
     }
@@ -226,7 +226,8 @@ esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_e
     }
 
     mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
-    ESP_RETURN_ON_ERROR(begin_write(x_start, x_end), TAG, "set panel write window");
+    ESP_RETURN_ON_ERROR(set_write_window(x_start, x_end), TAG, "set panel write window");
+    ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "drain panel window commands");
     // The payload FIFO can empty before the final LP bits have reached the panel.
     esp_rom_delay_us(20);
     mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_HS);
@@ -234,7 +235,8 @@ esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_e
     // The panel's GRAM is portrait: one packet is one 60-pixel panel row.
     uint32_t words[PIXEL_PACKET_WORDS] = {0};
     uint8_t *packet = (uint8_t *)words;
-    packet[0] = 0x3c;
+    // Start the write with a full row of RGB data at the window origin.
+    packet[0] = WRITE_MEMORY_START;
     for (unsigned x = x_start; x < x_end; ++x) {
         if (bgr != NULL) {
             for (unsigned y = 0; y < DFR_HEIGHT; ++y) {
@@ -245,6 +247,7 @@ esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_e
             }
         }
         ESP_RETURN_ON_ERROR(write_long_packet(words, PIXEL_PACKET_BYTES), TAG, "write panel row %u", x);
+        packet[0] = WRITE_MEMORY_CONTINUE;
     }
     ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "drain panel FIFO");
     esp_rom_delay_us(10);
