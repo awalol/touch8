@@ -1,12 +1,10 @@
-//
-// Created by awalol on 2026/11/19.
-//
+#pragma once
 
-#ifndef TOUCH8_DISPLAY_H
-#define TOUCH8_DISPLAY_H
-
+#include <stdint.h>
 #include "esp_err.h"
 
-esp_err_t touch8_display_init();
+esp_err_t touch8_display_init(void);
 
-#endif //TOUCH8_DISPLAY_H
+// Write columns [x_start, x_end) from a row-major 2170x60 BGR888 framebuffer.
+// NULL clears the same range.
+esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_end);

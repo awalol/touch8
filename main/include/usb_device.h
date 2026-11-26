@@ -5,6 +5,8 @@
 #ifndef TOUCH8_USB_DEVICE_H
 #define TOUCH8_USB_DEVICE_H
 
-esp_err_t touch8_usb_device_init();
+#include "esp_err.h"
+
+esp_err_t touch8_usb_device_init(void);
 
 #endif //TOUCH8_USB_DEVICE_H

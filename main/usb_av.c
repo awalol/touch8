@@ -1,108 +1,173 @@
-//
-// Created by awalol on 2026/11/20.
-//
-
-#include "esp_log.h"
-#include "tinyusb.h"
-#include "device/usbd_pvt.h"
 #include "usb_av.h"
 
-static const char *TAG = "usb_av";
+#include "tinyusb.h"
+#include "device/usbd_pvt.h"
+#include "esp_log.h"
+#include "usb_dfr.h"
 
-typedef struct {
-    uint8_t itf_num;
+enum { RX_MAX_PACKET = 512, RX_BUFFER_SIZE = 16 * RX_MAX_PACKET, TX_EPSIZE = 128 };
+
+static const char *TAG = "usb_av";
+static struct {
+    uint8_t rhport;
     uint8_t ep_out;
     uint8_t ep_in;
-    uint16_t rx_xfer_len;
-    uint8_t rhport;
-} av_interface_t;
-
-static av_interface_t av_itf;
-
-#define RX_EPSIZE 512
-#define TX_EPSIZE 128
+    uint16_t max_packet;
+    bool receiving;
+    bool processing;
+    uint32_t session;
+    uint32_t work_session;
+    size_t rx_length;
+    size_t rx_offset;
+    size_t reply_length;
+    uint8_t reply[TX_EPSIZE];
+} av;
 
 typedef struct {
-    TUD_EPBUF_DEF(epout, RX_EPSIZE);
+    TUD_EPBUF_DEF(out, RX_BUFFER_SIZE);
+    TUD_EPBUF_DEF(in, TX_EPSIZE);
+} av_buffers_t;
 
-    TUD_EPBUF_DEF(epin, TX_EPSIZE);
-} av_epbuf_t;
+CFG_TUD_MEM_SECTION static av_buffers_t epbuf;
 
-CFG_TUD_MEM_SECTION static av_epbuf_t av_epbuf;
-
-static void av_init() {
-}
-
-static void av_reset(uint8_t rhport) {
-    av_itf.itf_num = 0;
-    av_itf.ep_out = 0;
-    av_itf.ep_in = 0;
-    av_itf.rhport = 0;
-}
-
-static uint16_t av_open(uint8_t rhport, tusb_desc_interface_t const *desc_intf, uint16_t max_len) {
-    TU_VERIFY(desc_intf->bInterfaceClass == TUSB_CLASS_AUDIO_VIDEO &&
-              desc_intf->bInterfaceSubClass == 0 &&
-              desc_intf->bInterfaceProtocol == 0, 0);
-
-    const uint16_t drv_len = sizeof(tusb_desc_interface_t) + 2 * sizeof(tusb_desc_endpoint_t);
-    TU_VERIFY(max_len >= drv_len && desc_intf->bNumEndpoints == 2, 0);
-    // 从描述符打开一对 USB 端点，并把 IN、OUT 地址写给你的驱动
-    TU_VERIFY(usbd_open_edpt_pair(rhport, tu_desc_next(desc_intf), 2, TUSB_XFER_BULK,
-                  &av_itf.ep_out, &av_itf.ep_in), 0);
-
-    const uint8_t *p_desc = tu_desc_next(desc_intf);
-    const tusb_desc_endpoint_t *desc_ep = (const tusb_desc_endpoint_t *) p_desc;
-
-    av_itf.itf_num = desc_intf->bInterfaceNumber;
-    av_itf.rx_xfer_len = tu_edpt_packet_size(desc_ep);
-    av_itf.rhport = rhport;
-
-    if (av_itf.ep_out != 0) {
-        TU_ASSERT(usbd_edpt_xfer(rhport, av_itf.ep_out, av_epbuf.epout, av_itf.rx_xfer_len, false));
+static void av_pump(void)
+{
+    if (!av.ep_out || av.processing) {
+        return;
     }
 
-    return drv_len;
+    if (av.reply_length) {
+        if (!usbd_edpt_ready(av.rhport, av.ep_in)) {
+            return;
+        }
+        memcpy(epbuf.in, av.reply, av.reply_length);
+        if (!usbd_edpt_xfer(av.rhport, av.ep_in, epbuf.in, av.reply_length, false)) {
+            ESP_LOGE(TAG, "Could not submit Bulk IN transfer");
+            usbd_edpt_stall(av.rhport, av.ep_in);
+            return;
+        }
+        av.reply_length = 0;
+    }
+
+    while (av.rx_offset < av.rx_length) {
+        size_t used = touch8_dfr_receive(epbuf.out + av.rx_offset, av.rx_length - av.rx_offset);
+        if (!used) {
+            break;
+        }
+        av.rx_offset += used;
+        size_t length = touch8_dfr_message_length();
+        if (length) {
+            av.processing = true;
+            av.work_session = av.session;
+            // Leave OUT unarmed until the worker releases the message buffer.
+            touch8_dfr_process(length);
+            return;
+        }
+    }
+
+    av.rx_length = 0;
+    av.rx_offset = 0;
+    if (!av.receiving && usbd_edpt_ready(av.rhport, av.ep_out)) {
+        // Read whole packets in batches within a known message. A single packet
+        // at either end lets short messages and non-aligned tails complete promptly.
+        size_t remaining = touch8_dfr_message_remaining();
+        size_t batch = tu_min32(remaining, sizeof(epbuf.out));
+        uint16_t packets = tu_max32(1, batch / av.max_packet);
+        uint16_t length = packets * av.max_packet;
+        av.receiving = usbd_edpt_xfer(av.rhport, av.ep_out, epbuf.out, length, false);
+        if (!av.receiving) {
+            ESP_LOGE(TAG, "Could not submit Bulk OUT transfer");
+            usbd_edpt_stall(av.rhport, av.ep_out);
+        }
+    }
 }
 
+void touch8_av_complete(const uint8_t *reply, size_t length)
+{
+    av.processing = false;
+    if (av.work_session == av.session && length <= sizeof(av.reply)) {
+        memcpy(av.reply, reply, length);
+        av.reply_length = length;
+    }
+    av_pump();
+}
 
-// 处理主机通过 EP0 发来的控制请求
-static bool av_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request) {
+static void av_init(void)
+{
+}
+
+static void av_reset(uint8_t rhport)
+{
+    ++av.session;
+    av.ep_out = 0;
+    av.ep_in = 0;
+    av.receiving = false;
+    av.rx_length = 0;
+    av.rx_offset = 0;
+    av.reply_length = 0;
+    touch8_dfr_reset();
+}
+
+static uint16_t av_open(uint8_t rhport, const tusb_desc_interface_t *desc_intf, uint16_t max_len)
+{
+    TU_VERIFY(desc_intf->bInterfaceClass == TUSB_CLASS_AUDIO_VIDEO &&
+              desc_intf->bInterfaceSubClass == 0 && desc_intf->bInterfaceProtocol == 0, 0);
+
+    const uint16_t length = sizeof(*desc_intf) + 2 * sizeof(tusb_desc_endpoint_t);
+    TU_VERIFY(max_len >= length && desc_intf->bNumEndpoints == 2, 0);
+
+    const tusb_desc_endpoint_t *first = (const tusb_desc_endpoint_t *)tu_desc_next(desc_intf);
+    const tusb_desc_endpoint_t *second = (const tusb_desc_endpoint_t *)tu_desc_next(first);
+    const tusb_desc_endpoint_t *out = tu_edpt_dir(first->bEndpointAddress) == TUSB_DIR_OUT ? first : second;
+    uint16_t max_packet = tu_edpt_packet_size(out);
+    TU_VERIFY(max_packet > 0 && max_packet <= RX_MAX_PACKET, 0);
+
+    TU_VERIFY(usbd_open_edpt_pair(rhport, (const uint8_t *)first, 2, TUSB_XFER_BULK,
+                                  &av.ep_out, &av.ep_in), 0);
+    TU_VERIFY(av.ep_out && av.ep_in, 0);
+    av.rhport = rhport;
+    av.max_packet = max_packet;
+    av_pump();
+    return length;
+}
+
+static bool av_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control_request_t *request)
+{
+    if (stage == CONTROL_STAGE_SETUP && request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD &&
+        request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_ENDPOINT &&
+        request->wValue == TUSB_REQ_FEATURE_EDPT_HALT) {
+        if (request->bRequest == TUSB_REQ_SET_FEATURE && request->wIndex == av.ep_out) {
+            av.receiving = false;
+            av.rx_offset = av.rx_length = 0;
+            touch8_dfr_reset();
+        }
+        if (request->bRequest == TUSB_REQ_CLEAR_FEATURE) {
+            av_pump();
+        }
+    }
     return false;
 }
 
-void tud_av_rx_cb(const uint8_t *buffer, uint32_t len) {
-    // uint8_t *rx = av_epbuf.epout;
-
-    ESP_LOG_BUFFER_HEXDUMP(TAG, buffer, len,ESP_LOG_DEBUG);
-}
-
-uint32_t tud_av_write(const void *buffer, uint32_t len) {
-    TU_VERIFY(usbd_edpt_claim(av_itf.rhport, av_itf.ep_in), 0);
-    const uint32_t xact_len = tu_min32(len, TX_EPSIZE);
-    memcpy(av_epbuf.epin, buffer, xact_len);
-    TU_ASSERT(usbd_edpt_xfer(av_itf.rhport, av_itf.ep_in, av_epbuf.epin, (uint16_t)xact_len, false), 0);
-    return xact_len;
-}
-
-// 处理驱动所属的非 EP0 端点的传输完成事件
-static bool av_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
-    if (ep_addr == av_itf.ep_out) {
-        tud_av_rx_cb(av_epbuf.epout, xferred_bytes);
-
-        usbd_edpt_xfer(rhport, av_itf.ep_out, av_epbuf.epout, av_itf.rx_xfer_len, false);
-    } else if (ep_addr == av_itf.ep_in) {
-        // Send Complete
+static bool av_xfer_cb(uint8_t rhport, uint8_t endpoint, xfer_result_t result, uint32_t bytes)
+{
+    if (endpoint == av.ep_out) {
+        av.receiving = false;
+        if (result == XFER_RESULT_SUCCESS && bytes <= sizeof(epbuf.out)) {
+            av.rx_length = bytes;
+            av.rx_offset = 0;
+        } else {
+            touch8_dfr_reset();
+            ESP_LOGW(TAG, "Bulk OUT transfer failed (%d)", result);
+        }
+    } else if (endpoint == av.ep_in && result != XFER_RESULT_SUCCESS) {
+        ESP_LOGW(TAG, "Bulk IN transfer failed (%d)", result);
     }
-
+    av_pump();
     return true;
 }
 
-static usbd_class_driver_t const av_driver =
-{
-#if CFG_TUSB_DEBUG >= CFG_TUD_LOG_LEVEL
-    .name = DRIVER_NAME("AudioVideo"),
-#endif
+static const usbd_class_driver_t av_driver = {
+    .name = "AudioVideo",
     .init = av_init,
     .reset = av_reset,
     .open = av_open,
@@ -110,7 +175,8 @@ static usbd_class_driver_t const av_driver =
     .xfer_cb = av_xfer_cb,
 };
 
-usbd_class_driver_t const *usbd_app_driver_get_cb(uint8_t *driver_count) {
+const usbd_class_driver_t *usbd_app_driver_get_cb(uint8_t *driver_count)
+{
     *driver_count = 1;
     return &av_driver;
 }

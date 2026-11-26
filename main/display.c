@@ -1,228 +1,252 @@
-//
-// Created by awalol on 2026/11/19.
-//
+#include "display.h"
 
-#include <stdio.h>
-#include <inttypes.h>
-
+#include <string.h>
+#include "dfr_mcu_reference.h"
+#include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_ldo_regulator.h"
-#include "esp_log.h"
-#include "wt_bsp.h"
-#include "hal/mipi_dsi_hal.h"
-#include "hal/mipi_dsi_host_ll.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "esp_lcd_panel_io.h"
+#include "hal/mipi_dsi_hal.h"
+#include "hal/mipi_dsi_host_ll.h"
 
-#include "include/display.h"
-
-#define MIPI_RESET_IO 31
-#define TOUCHBAR_WIDTH 2170
-#define TOUCHBAR_HEIGHT 60
+enum {
+    RESET_GPIO = 31,
+    DSI_BUS = 0,
+    DSI_VC = 0,
+    FIFO_TIMEOUT_US = 10000,
+    GET_ADDRESS_MODE = 0x0b,
+    SET_ADDRESS_MODE = 0x36,
+    WRITE_MEMORY_START = 0x2c,
+    PANEL_COLUMN_REVERSE = 1 << 6,
+    PIXEL_PACKET_BYTES = 1 + DFR_HEIGHT * 3,
+    PIXEL_PACKET_WORDS = (PIXEL_PACKET_BYTES + sizeof(uint32_t) - 1) / sizeof(uint32_t),
+};
 
 static const char *TAG = "display";
+static esp_lcd_dsi_bus_handle_t panel_bus;
+static dsi_host_dev_t *const host = MIPI_DSI_LL_GET_HOST(DSI_BUS);
 
-#define REGFLAG_DELAY         0XFE
-#define REGFLAG_END_OF_TABLE  0xFC   /* END OF REGISTERS MARKER */
+static const uint8_t column_window[] = {0x2a, 0x00, 0x00, 0x00, DFR_HEIGHT - 1};
 
-struct touchbar_disp_cmd {
-    uint8_t cmd; // 0x3C
-    uint8_t rgb[TOUCHBAR_HEIGHT][3]; // 一行 60 个像素
-};
+static esp_err_t wait_tx_empty(void)
+{
+    int64_t deadline = esp_timer_get_time() + FIFO_TIMEOUT_US;
+    while (!mipi_dsi_host_ll_gen_is_cmd_fifo_empty(host) ||
+           !mipi_dsi_host_ll_gen_is_write_fifo_empty(host)) {
+        if (esp_timer_get_time() >= deadline) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    return ESP_OK;
+}
 
-struct LCM_setting_table {
-    uint8_t cmd;
-    uint8_t count;
-    uint8_t para_list[52];
-};
+static esp_err_t wait_cmd_space(int64_t deadline)
+{
+    while (mipi_dsi_host_ll_gen_is_cmd_fifo_full(host)) {
+        if (esp_timer_get_time() >= deadline) {
+            return ESP_ERR_TIMEOUT;
+        }
+    }
+    return ESP_OK;
+}
 
-static struct LCM_setting_table lcm_initialization_setting[] = {
-    // 退出休眠
-    {0x11, 0, {}},
-    {REGFLAG_DELAY, 200, {}},
+static esp_err_t write_long_packet(const uint32_t *words, uint16_t len)
+{
+    int64_t deadline = esp_timer_get_time() + FIFO_TIMEOUT_US;
+    for (size_t offset = 0; offset < len; offset += sizeof(*words)) {
+        while (mipi_dsi_host_ll_gen_is_write_fifo_full(host)) {
+            if (esp_timer_get_time() >= deadline) {
+                return ESP_ERR_TIMEOUT;
+            }
+        }
+        mipi_dsi_host_ll_gen_write_payload_fifo(host, *words++);
+    }
 
-    // 初始化序列
-    {0x2A, 4, {0x00, 0x00, 0x00, 0x3B}},
-    {0x2B, 4, {0x00, 0x00, 0x08, 0x79}},
-    {0x2C, 1, {0xFF}},
+    esp_err_t ret = wait_cmd_space(deadline);
+    if (ret == ESP_OK) {
+        mipi_dsi_host_ll_gen_set_packet_header(host, DSI_VC, MIPI_DSI_DT_GENERIC_LONG_WRITE,
+                                               len >> 8, len & 0xff);
+    }
+    return ret;
+}
 
-    // 设置屏幕亮度
-    {0x51, 1, {0xFF}},
+static esp_err_t write_command(const uint8_t *packet, uint16_t len)
+{
+    if (len > 2) {
+        uint32_t words[2] = {0};
+        if (len > sizeof(words)) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        memcpy(words, packet, len);
+        return write_long_packet(words, len);
+    }
 
-    {0xB0, 1, {0xAC}},
-    {REGFLAG_DELAY, 10, {}},
-    {0xD4, 5, {0x07, 0xC0, 0x80, 0x00, 0x80}},
-    {0xB0, 1, {0xCA}},
-    {0x35, 0, {}},
+    esp_err_t ret = wait_cmd_space(esp_timer_get_time() + FIFO_TIMEOUT_US);
+    if (ret == ESP_OK) {
+        mipi_dsi_host_ll_gen_set_packet_header(host, DSI_VC,
+                                               len == 1 ? MIPI_DSI_DT_GENERIC_SHORT_WRITE_1
+                                                        : MIPI_DSI_DT_GENERIC_SHORT_WRITE_2,
+                                               len == 1 ? 0 : packet[1], packet[0]);
+    }
+    return ret;
+}
 
-    // 开启显示
-    {0x29, 0, {}},
+static esp_err_t begin_write(unsigned x_start, unsigned x_end)
+{
+    // The mounted display's x axis maps to the native GRAM page address.
+    unsigned last = x_end - 1;
+    const uint8_t page_window[] = {0x2b, x_start >> 8, x_start & 0xff, last >> 8, last & 0xff};
+    const uint8_t start[] = {WRITE_MEMORY_START, 0xff};
+    ESP_RETURN_ON_ERROR(write_command(column_window, sizeof(column_window)), TAG, "set column window");
+    ESP_RETURN_ON_ERROR(write_command(page_window, sizeof(page_window)), TAG, "set page window");
+    ESP_RETURN_ON_ERROR(write_command(start, sizeof(start)), TAG, "start GRAM write");
+    return wait_tx_empty();
+}
 
-    // 应用亮度
-    {0x53, 1, {0x20}},
-
-    // {, , {}},
-
-    {REGFLAG_END_OF_TABLE, 0x00, {}}
-};
-
-esp_err_t lcd_power_on() {
-    gpio_config_t reset_config = {
-        .pin_bit_mask = BIT(MIPI_RESET_IO),
+static esp_err_t reset_panel(void)
+{
+    const gpio_config_t reset = {
+        .pin_bit_mask = 1ULL << RESET_GPIO,
         .mode = GPIO_MODE_OUTPUT,
     };
-    ESP_RETURN_ON_ERROR(gpio_config(&reset_config), TAG, "configure reset GPIO failed");
-
-    gpio_set_level(MIPI_RESET_IO, 1);
+    ESP_RETURN_ON_ERROR(gpio_set_level(RESET_GPIO, 1), TAG, "set panel reset high");
+    ESP_RETURN_ON_ERROR(gpio_config(&reset), TAG, "configure panel reset");
     vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(MIPI_RESET_IO, 0);
+    ESP_RETURN_ON_ERROR(gpio_set_level(RESET_GPIO, 0), TAG, "assert panel reset");
+    vTaskDelay(pdMS_TO_TICKS(100));
+    ESP_RETURN_ON_ERROR(gpio_set_level(RESET_GPIO, 1), TAG, "release panel reset");
     vTaskDelay(pdMS_TO_TICKS(10));
-    gpio_set_level(MIPI_RESET_IO, 1);
-
     return ESP_OK;
 }
 
-esp_err_t lcd_panel_init(esp_lcd_panel_io_handle_t io) {
-    dsi_host_dev_t *host = MIPI_DSI_LL_GET_HOST(0);
-    // 让时钟Lane保持LP
-    mipi_dsi_host_ll_set_clock_lane_state(host, MIPI_DSI_LL_CLOCK_LANE_STATE_LP);
-    vTaskDelay(pdMS_TO_TICKS(10));
+static esp_err_t init_panel(void)
+{
+    static const struct {
+        uint8_t len;
+        uint8_t delay_ms;
+        uint8_t data[6];
+    } commands[] = {
+        {1, 200, {0x11}},
+        // The native GRAM columns run along the mounted screen's short edge.
+        {2, 0,   {SET_ADDRESS_MODE, PANEL_COLUMN_REVERSE}},
+        {2, 0,   {WRITE_MEMORY_START, 0xff}},
+        {2, 0,   {0x51, 192}},
+        {2, 10,  {0xb0, 0xac}},
+        {6, 0,   {0xd4, 0x07, 0xc0, 0x80, 0x00, 0x80}},
+        {2, 0,   {0xb0, 0xca}},
+        {1, 0,   {0x35}},
+        {1, 0,   {0x29}},
+        {2, 20,  {0x53, 0x20}},
+    };
 
-    for (uint32_t i = 0;; i++) {
-        if (lcm_initialization_setting[i].cmd == REGFLAG_END_OF_TABLE) {
-            break;
-        }
-        if (lcm_initialization_setting[i].cmd == REGFLAG_DELAY) {
-            vTaskDelay(pdMS_TO_TICKS(lcm_initialization_setting[i].count));
+    mipi_dsi_host_ll_set_clock_lane_state(host, MIPI_DSI_LL_CLOCK_LANE_STATE_LP);
+    mipi_dsi_host_ll_enable_te_ack(host, false);
+    mipi_dsi_host_ll_enable_cmd_ack(host, false);
+    mipi_dsi_host_ll_set_gen_short_wr_speed_mode(host, 1, MIPI_DSI_LL_TRANS_SPEED_LP);
+    mipi_dsi_host_ll_set_gen_short_wr_speed_mode(host, 2, MIPI_DSI_LL_TRANS_SPEED_LP);
+    mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
+
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        if (commands[i].data[0] == WRITE_MEMORY_START) {
+            ESP_RETURN_ON_ERROR(begin_write(0, DFR_WIDTH), TAG, "set initial panel window");
         } else {
-            ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io,
-                                    lcm_initialization_setting[i].cmd,
-                                    lcm_initialization_setting[i].para_list,
-                                    lcm_initialization_setting[i].count),
-                                TAG,
-                                "send command failed");
+            ESP_RETURN_ON_ERROR(write_command(commands[i].data, commands[i].len), TAG,
+                                "send panel command %02x", commands[i].data[0]);
+        }
+        if (commands[i].delay_ms) {
+            ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "wait for panel command");
+            vTaskDelay(pdMS_TO_TICKS(commands[i].delay_ms));
         }
     }
 
+    uint8_t id[3] = {0};
+    mipi_dsi_hal_context_t hal = {.host = host};
+    mipi_dsi_host_ll_set_gen_short_rd_speed_mode(host, 1, MIPI_DSI_LL_TRANS_SPEED_LP);
+    mipi_dsi_host_ll_set_mrps_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
+    if (mipi_dsi_hal_host_gen_read_short_packet(&hal, DSI_VC, MIPI_DSI_DT_GENERIC_READ_REQUEST_1,
+                                                0x04, id, sizeof(id))) {
+        ESP_LOGI(TAG, "Panel ID: %02x %02x %02x", id[0], id[1], id[2]);
+    } else {
+        ESP_LOGW(TAG, "Panel ID read timed out");
+    }
+    uint8_t address_mode = 0;
+    if (!mipi_dsi_hal_host_gen_read_short_packet(&hal, DSI_VC, MIPI_DSI_DT_GENERIC_READ_REQUEST_1,
+                                                 GET_ADDRESS_MODE, &address_mode, sizeof(address_mode))) {
+        ESP_LOGW(TAG, "Panel address mode read timed out");
+    } else if (address_mode != PANEL_COLUMN_REVERSE) {
+        ESP_LOGW(TAG, "Panel address mode 0x%02x differs from 0x%02x", address_mode, PANEL_COLUMN_REVERSE);
+    } else {
+        ESP_LOGI(TAG, "Panel address mode: 0x%02x", address_mode);
+    }
+    mipi_dsi_host_ll_enable_bta(host, false);
     mipi_dsi_host_ll_set_clock_lane_state(host, MIPI_DSI_LL_CLOCK_LANE_STATE_HS);
-
+    vTaskDelay(pdMS_TO_TICKS(10));
     return ESP_OK;
 }
 
-esp_err_t lcd_panel_get_id(esp_lcd_panel_io_handle_t io) {
-    uint8_t id[4] = {0};
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_rx_param(io, 0x04, id, sizeof(id)),
-                        TAG,
-                        "receive get id failed");
-
-    ESP_LOGI(TAG, "Touchbar ID: %02x %02x %02x", id[0], id[1], id[2]);
-
-    return ESP_OK;
-}
-
-esp_err_t touch8_display_init() {
-    ESP_LOGI(TAG, "Initializing TouchBar Display");
+esp_err_t touch8_display_init(void)
+{
+    const esp_lcd_dsi_bus_config_t bus = {
+        .bus_id = DSI_BUS,
+        .num_data_lanes = 1,
+        .lane_bit_rate_mbps = 513,
+    };
+    const esp_ldo_channel_config_t ldo = {.chan_id = 3, .voltage_mv = 2500};
+    esp_ldo_channel_handle_t ldo_handle = NULL;
     esp_err_t ret;
 
-    esp_lcd_dsi_bus_handle_t mipi_dsi_bus = NULL;
-    esp_lcd_dsi_bus_config_t bus_config = {
-        .bus_id = 0,
-        .num_data_lanes = 1,
-        // .lane_bit_rate_mbps = 400
-        .lane_bit_rate_mbps = 513 // firmware value
-    };
-
-    // DBI 接口主要用作 esp_lcd 组件中的控制 IO 层。使用该接口可读写 LCD 设备内部的配置寄存器。
-    esp_lcd_panel_io_handle_t mipi_dbi_io = NULL;
-    esp_lcd_dbi_io_config_t dbi_config = {
-        .virtual_channel = 0,
-        .lcd_cmd_bits = 8,
-        .lcd_param_bits = 8
-    };
-
-    esp_ldo_channel_handle_t dphy_ldo = NULL;
-    const esp_ldo_channel_config_t dphy_ldo_config = {
-        .chan_id = 3,
-        .voltage_mv = 2500,
-    };
-    ESP_GOTO_ON_ERROR(esp_ldo_acquire_channel(&dphy_ldo_config, &dphy_ldo), err, TAG, "enable DSI PHY LDO failed");
-
-    ESP_GOTO_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config,&mipi_dsi_bus), err, TAG, "create dsi bus failed");
-    ESP_GOTO_ON_ERROR(esp_lcd_new_panel_io_dbi(mipi_dsi_bus,&dbi_config,&mipi_dbi_io), err, TAG,
-                      "create dbi io failed");
-
-    ESP_GOTO_ON_ERROR(lcd_power_on(), err, TAG, "lcd_power_on failed");
-    ESP_GOTO_ON_ERROR(lcd_panel_init(mipi_dbi_io), err, TAG, "lcd_panel_init failed");
-    ESP_GOTO_ON_ERROR(lcd_panel_get_id(mipi_dbi_io), err, TAG, "lcd_panel_get_id failed");
-
-    struct touchbar_disp_cmd data = {.cmd = 0x3C};
-    mipi_dsi_hal_context_t pixel_tx = {.host = MIPI_DSI_LL_GET_HOST(bus_config.bus_id)};
-    mipi_dsi_host_ll_set_gen_long_wr_speed_mode(pixel_tx.host, MIPI_DSI_LL_TRANS_SPEED_HS);
-
-    /*for (unsigned y = 0; y < TOUCHBAR_HEIGHT; ++y) {
-        data.rgb[y][0] = 255;
-        data.rgb[y][1] = 255;
-        data.rgb[y][2] = 255;
-    }
-
-    while (1) {
-        mipi_dsi_hal_host_gen_write_long_packet(&pixel_tx, dbi_config.virtual_channel,
-                                              MIPI_DSI_DT_GENERIC_LONG_WRITE, &data, sizeof(data));
-    }*/
-
-    /*enum { ROWS = 2170, HUE_PERIOD = 6 * 256 };
-
-    static const uint8_t rainbow[][3] = {
-        {255, 0, 0}, // 红
-        {255, 255, 0}, // 黄
-        {0, 255, 0}, // 绿
-        {0, 255, 255}, // 青
-        {0, 0, 255}, // 蓝
-        {255, 0, 255}, // 紫
-        {255, 0, 0}, // 回到红
-    };
-
-    unsigned phase = 60;
-
-    while (1) {
-        for (unsigned x = 0; x < ROWS; ++x) {
-            unsigned hue = (x * HUE_PERIOD / ROWS + phase) % HUE_PERIOD;
-            unsigned segment = hue >> 8;
-            unsigned t = hue & 0xFF;
-            uint8_t rgb[3];
-
-            for (unsigned c = 0; c < 3; ++c) {
-                unsigned a = rainbow[segment][c];
-                unsigned b = rainbow[segment + 1][c];
-                rgb[c] = (a * (256 - t) + b * t) >> 8;
-            }
-
-            for (unsigned y = 0; y < 60; ++y) {
-                data.rgb[y][0] = rgb[0];
-                data.rgb[y][1] = rgb[1];
-                data.rgb[y][2] = rgb[2];
-            }
-
-            mipi_dsi_hal_host_gen_write_long_packet(&pixel_tx, dbi_config.virtual_channel,
-                                                    MIPI_DSI_DT_GENERIC_LONG_WRITE, &data, sizeof(data));
-        }
-
-        phase = (phase + 12) % HUE_PERIOD;
-    }*/
+    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo, &ldo_handle), TAG, "enable DSI PHY supply");
+    ESP_GOTO_ON_ERROR(esp_lcd_new_dsi_bus(&bus, &panel_bus), fail, TAG, "create DSI bus");
+    ESP_GOTO_ON_ERROR(reset_panel(), fail, TAG, "reset Touch Bar panel");
+    ESP_GOTO_ON_ERROR(init_panel(), fail, TAG, "initialize Touch Bar panel");
+    ESP_GOTO_ON_ERROR(touch8_display_draw(NULL, 0, DFR_WIDTH), fail, TAG, "clear Touch Bar panel");
+    ESP_LOGI(TAG, "Initialized 2170x60 Touch Bar panel, 1 DSI lane");
     return ESP_OK;
 
-err:
-    ESP_LOGE(TAG, "Touch Bar Display startup stopped: %s", esp_err_to_name(ret));
-    if (mipi_dbi_io) {
-        esp_lcd_panel_io_del(mipi_dbi_io);
+fail:
+    if (panel_bus != NULL) {
+        esp_lcd_del_dsi_bus(panel_bus);
+        panel_bus = NULL;
     }
-    if (mipi_dsi_bus) {
-        esp_lcd_del_dsi_bus(mipi_dsi_bus);
+    esp_ldo_release_channel(ldo_handle);
+    return ret;
+}
+
+esp_err_t touch8_display_draw(const uint8_t *bgr, unsigned x_start, unsigned x_end)
+{
+    if (panel_bus == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
-    if (dphy_ldo) {
-        esp_ldo_release_channel(dphy_ldo);
+    if (x_start >= x_end || x_end > DFR_WIDTH) {
+        return ESP_ERR_INVALID_ARG;
     }
-    return ESP_FAIL;
+
+    mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_LP);
+    ESP_RETURN_ON_ERROR(begin_write(x_start, x_end), TAG, "set panel write window");
+    // The payload FIFO can empty before the final LP bits have reached the panel.
+    esp_rom_delay_us(20);
+    mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_HS);
+
+    // The panel's GRAM is portrait: one packet is one 60-pixel panel row.
+    uint32_t words[PIXEL_PACKET_WORDS] = {0};
+    uint8_t *packet = (uint8_t *)words;
+    packet[0] = 0x3c;
+    for (unsigned x = x_start; x < x_end; ++x) {
+        if (bgr != NULL) {
+            for (unsigned y = 0; y < DFR_HEIGHT; ++y) {
+                const uint8_t *pixel = bgr + y * DFR_STRIDE + x * 3;
+                packet[1 + y * 3] = pixel[2];
+                packet[2 + y * 3] = pixel[1];
+                packet[3 + y * 3] = pixel[0];
+            }
+        }
+        ESP_RETURN_ON_ERROR(write_long_packet(words, PIXEL_PACKET_BYTES), TAG, "write panel row %u", x);
+    }
+    ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "drain panel FIFO");
+    esp_rom_delay_us(10);
+    return ESP_OK;
 }
