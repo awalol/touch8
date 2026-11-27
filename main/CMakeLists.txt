@@ -17,7 +17,7 @@ set(TOUCH8_J79_FIRMWARE "" CACHE FILEPATH "A1706 J79 RAM firmware in SPI wire fo
 set(TOUCH8_J79_CALIBRATION "" CACHE STRING "Optional path to the raw MtCl dump, relative to the project directory or absolute")
 set(j79_firmware "${TOUCH8_J79_FIRMWARE}")
 if(NOT j79_firmware)
-    set(j79_firmware "${PROJECT_DIR}/research/touchbar/firmware-usb/extracted/a1706/spi/a1706-constructed-fw.wire.bin")
+    set(j79_firmware "${PROJECT_DIR}/firmware/a1706.bin")
 endif()
 
 if(EXISTS "${j79_firmware}" OR TOUCH8_J79_FIRMWARE)
@@ -29,7 +29,7 @@ if(EXISTS "${j79_firmware}" OR TOUCH8_J79_FIRMWARE)
     target_add_binary_data(${COMPONENT_LIB} "${CMAKE_CURRENT_BINARY_DIR}/j79_firmware.bin" BINARY)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE TOUCH8_HAS_J79_FIRMWARE)
 else()
-    message(STATUS "J79 touch firmware unavailable. Set TOUCH8_J79_FIRMWARE to enable SPI touch.")
+    message(STATUS "J79 touch firmware unavailable. Place it at firmware/a1706.bin or set TOUCH8_J79_FIRMWARE to enable SPI touch.")
 endif()
 
 if(NOT TOUCH8_J79_CALIBRATION STREQUAL "")

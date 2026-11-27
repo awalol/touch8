@@ -43,3 +43,5 @@ dependencies.lock
 managed_components
 
 research/
+
+/firmware/a1706.bin
