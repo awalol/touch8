@@ -1,7 +1,6 @@
 #include "display.h"
 
 #include <string.h>
-#include "dfr_mcu_reference.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_lcd_mipi_dsi.h"
@@ -23,8 +22,6 @@ enum {
     WRITE_MEMORY_START = 0x2c,
     WRITE_MEMORY_CONTINUE = 0x3c,
     PANEL_COLUMN_REVERSE = 1 << 6,
-    PIXEL_PACKET_BYTES = 1 + DFR_HEIGHT * 3,
-    PIXEL_PACKET_WORDS = (PIXEL_PACKET_BYTES + sizeof(uint32_t) - 1) / sizeof(uint32_t),
 };
 
 static const char *TAG = "display";
@@ -55,16 +52,21 @@ static esp_err_t wait_cmd_space(int64_t deadline)
     return ESP_OK;
 }
 
-static esp_err_t write_long_packet(const uint32_t *words, uint16_t len)
+static esp_err_t write_long_packet(uint32_t first_word, const uint32_t *remaining_words, uint16_t len)
 {
     int64_t deadline = esp_timer_get_time() + FIFO_TIMEOUT_US;
-    for (size_t offset = 0; offset < len; offset += sizeof(*words)) {
+    uint32_t word = first_word;
+    for (size_t sent = sizeof(word); ; sent += sizeof(word)) {
         while (mipi_dsi_host_ll_gen_is_write_fifo_full(host)) {
             if (esp_timer_get_time() >= deadline) {
                 return ESP_ERR_TIMEOUT;
             }
         }
-        mipi_dsi_host_ll_gen_write_payload_fifo(host, *words++);
+        mipi_dsi_host_ll_gen_write_payload_fifo(host, word);
+        if (sent >= len) {
+            break;
+        }
+        word = *remaining_words++;
     }
 
     esp_err_t ret = wait_cmd_space(deadline);
@@ -83,7 +85,7 @@ static esp_err_t write_command(const uint8_t *packet, uint16_t len)
             return ESP_ERR_INVALID_SIZE;
         }
         memcpy(words, packet, len);
-        return write_long_packet(words, len);
+        return write_long_packet(words[0], words + 1, len);
     }
 
     esp_err_t ret = wait_cmd_space(esp_timer_get_time() + FIFO_TIMEOUT_US);
@@ -216,7 +218,7 @@ fail:
     return ret;
 }
 
-esp_err_t touch8_display_draw(const uint8_t *framebuffer, unsigned x_start, unsigned x_end)
+esp_err_t touch8_display_draw(const touch8_display_row_t *framebuffer, unsigned x_start, unsigned x_end)
 {
     if (panel_bus == NULL) {
         return ESP_ERR_INVALID_STATE;
@@ -232,21 +234,14 @@ esp_err_t touch8_display_draw(const uint8_t *framebuffer, unsigned x_start, unsi
     esp_rom_delay_us(20);
     mipi_dsi_host_ll_set_gen_long_wr_speed_mode(host, MIPI_DSI_LL_TRANS_SPEED_HS);
 
-    // The panel's GRAM is portrait: one packet is one 60-pixel panel row.
-    uint32_t words[PIXEL_PACKET_WORDS] = {0};
-    uint8_t *packet = (uint8_t *)words;
-    // Start the write with a full row of pixel data at the window origin.
-    packet[0] = WRITE_MEMORY_START;
-    // USB DFR and the panel use the same byte order within each pixel.
+    static const touch8_display_row_t black_row;
+    uint8_t command = WRITE_MEMORY_START;
     for (unsigned x = x_start; x < x_end; ++x) {
-        if (framebuffer != NULL) {
-            for (unsigned y = 0; y < DFR_HEIGHT; ++y) {
-                const uint8_t *pixel = framebuffer + y * DFR_STRIDE + x * 3;
-                memcpy(packet + 1 + y * 3, pixel, 3);
-            }
-        }
-        ESP_RETURN_ON_ERROR(write_long_packet(words, PIXEL_PACKET_BYTES), TAG, "write panel row %u", x);
-        packet[0] = WRITE_MEMORY_CONTINUE;
+        const uint32_t *words = framebuffer != NULL ? framebuffer[x].words : black_row.words;
+        uint32_t first_word = (words[0] & ~UINT32_C(0xff)) | command;
+        ESP_RETURN_ON_ERROR(write_long_packet(first_word, words + 1, TOUCH8_DISPLAY_ROW_BYTES),
+                            TAG, "write panel row %u", x);
+        command = WRITE_MEMORY_CONTINUE;
     }
     ESP_RETURN_ON_ERROR(wait_tx_empty(), TAG, "drain panel FIFO");
     esp_rom_delay_us(10);

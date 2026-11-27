@@ -2,10 +2,12 @@
 
 #include "tinyusb.h"
 #include "device/usbd_pvt.h"
+#include "esp_cache.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "usb_dfr.h"
 
-enum { RX_MAX_PACKET = 512, RX_BUFFER_SIZE = 16 * RX_MAX_PACKET, TX_EPSIZE = 128 };
+enum { RX_MAX_PACKET = 512, RX_BUFFER_SIZE = 32 * 1024, TX_EPSIZE = 128 };
 
 static const char *TAG = "usb_av";
 static struct {
@@ -17,9 +19,14 @@ static struct {
     bool processing;
     uint32_t session;
     uint32_t work_session;
+    uint8_t *rx_buffer;
+    uint16_t rx_capacity;
     size_t rx_length;
     size_t rx_offset;
     size_t reply_length;
+    int64_t reply_frame_committed_at;
+    int64_t in_frame_committed_at;
+    touch8_av_udcl_timing_t last_udcl;
     uint8_t reply[TX_EPSIZE];
 } av;
 
@@ -46,11 +53,15 @@ static void av_pump(void)
             usbd_edpt_stall(av.rhport, av.ep_in);
             return;
         }
+        av.in_frame_committed_at = av.reply_frame_committed_at;
+        if (av.in_frame_committed_at != 0) {
+            av.last_udcl.completed_at = 0;
+        }
         av.reply_length = 0;
     }
 
     while (av.rx_offset < av.rx_length) {
-        size_t used = touch8_dfr_receive(epbuf.out + av.rx_offset, av.rx_length - av.rx_offset);
+        size_t used = touch8_dfr_receive(av.rx_buffer + av.rx_offset, av.rx_length - av.rx_offset);
         if (!used) {
             break;
         }
@@ -74,7 +85,23 @@ static void av_pump(void)
         size_t batch = tu_min32(remaining, sizeof(epbuf.out));
         uint16_t packets = tu_max32(1, batch / av.max_packet);
         uint16_t length = packets * av.max_packet;
-        av.receiving = usbd_edpt_xfer(av.rhport, av.ep_out, epbuf.out, length, false);
+        av.rx_buffer = epbuf.out;
+#if CFG_TUD_DWC2_DMA_ENABLE && CFG_TUD_MEM_DCACHE_ENABLE
+        if (av.max_packet == RX_MAX_PACKET) {
+            // DMA writes into the message buffer, so the batch is limited by
+            // TinyUSB's uint16_t transfer length and whole USB packets.
+            uint16_t direct_length = tu_min32(remaining, UINT16_MAX) / RX_MAX_PACKET * RX_MAX_PACKET;
+            uint8_t *direct = touch8_dfr_dma_buffer(direct_length);
+            // The whole aligned span belongs to this transfer; invalidate old
+            // contents before DMA so a dirty line cannot overwrite received data.
+            if (direct != NULL && esp_cache_msync(direct, direct_length, ESP_CACHE_MSYNC_FLAG_DIR_M2C) == ESP_OK) {
+                av.rx_buffer = direct;
+                length = direct_length;
+            }
+        }
+#endif
+        av.rx_capacity = length;
+        av.receiving = usbd_edpt_xfer(av.rhport, av.ep_out, av.rx_buffer, length, false);
         if (!av.receiving) {
             ESP_LOGE(TAG, "Could not submit Bulk OUT transfer");
             usbd_edpt_stall(av.rhport, av.ep_out);
@@ -82,14 +109,20 @@ static void av_pump(void)
     }
 }
 
-void touch8_av_complete(const uint8_t *reply, size_t length)
+void touch8_av_complete(const uint8_t *reply, size_t length, int64_t frame_committed_at)
 {
     av.processing = false;
     if (av.work_session == av.session && length <= sizeof(av.reply)) {
         memcpy(av.reply, reply, length);
         av.reply_length = length;
+        av.reply_frame_committed_at = frame_committed_at;
     }
     av_pump();
+}
+
+touch8_av_udcl_timing_t touch8_av_last_udcl(void)
+{
+    return av.last_udcl;
 }
 
 static void av_init(void)
@@ -105,6 +138,8 @@ static void av_reset(uint8_t rhport)
     av.rx_length = 0;
     av.rx_offset = 0;
     av.reply_length = 0;
+    av.in_frame_committed_at = 0;
+    av.last_udcl.completed_at = 0;
     touch8_dfr_reset();
 }
 
@@ -127,6 +162,7 @@ static uint16_t av_open(uint8_t rhport, const tusb_desc_interface_t *desc_intf, 
     TU_VERIFY(av.ep_out && av.ep_in, 0);
     av.rhport = rhport;
     av.max_packet = max_packet;
+    ESP_LOGI(TAG, "Bulk OUT buffer: %u bytes (max packet %u)", RX_BUFFER_SIZE, max_packet);
     av_pump();
     return length;
 }
@@ -151,16 +187,39 @@ static bool av_control_xfer_cb(uint8_t rhport, uint8_t stage, const tusb_control
 static bool av_xfer_cb(uint8_t rhport, uint8_t endpoint, xfer_result_t result, uint32_t bytes)
 {
     if (endpoint == av.ep_out) {
+        if (!av.receiving) {
+            return true;
+        }
         av.receiving = false;
-        if (result == XFER_RESULT_SUCCESS && bytes <= sizeof(epbuf.out)) {
+        if (result == XFER_RESULT_SUCCESS && bytes <= av.rx_capacity) {
+#if CFG_TUD_DWC2_DMA_ENABLE && CFG_TUD_MEM_DCACHE_ENABLE
+            // TinyUSB's completion invalidation rounds to its cache line size.
+            // A short direct transfer may need the larger aligned PSRAM span.
+            if (bytes != 0 && bytes < av.rx_capacity && av.rx_buffer != epbuf.out &&
+                esp_cache_msync(av.rx_buffer, av.rx_capacity, ESP_CACHE_MSYNC_FLAG_DIR_M2C) != ESP_OK) {
+                touch8_dfr_reset();
+                ESP_LOGW(TAG, "Could not invalidate a short Bulk OUT transfer");
+                av_pump();
+                return true;
+            }
+#endif
             av.rx_length = bytes;
             av.rx_offset = 0;
         } else {
             touch8_dfr_reset();
             ESP_LOGW(TAG, "Bulk OUT transfer failed (%d)", result);
         }
-    } else if (endpoint == av.ep_in && result != XFER_RESULT_SUCCESS) {
-        ESP_LOGW(TAG, "Bulk IN transfer failed (%d)", result);
+    } else if (endpoint == av.ep_in) {
+        if (result != XFER_RESULT_SUCCESS) {
+            ESP_LOGW(TAG, "Bulk IN transfer failed (%d)", result);
+        } else if (av.in_frame_committed_at != 0) {
+            int64_t completed_at = esp_timer_get_time();
+            av.last_udcl = (touch8_av_udcl_timing_t) {
+                .completed_at = completed_at,
+                .duration_us = completed_at - av.in_frame_committed_at,
+            };
+        }
+        av.in_frame_committed_at = 0;
     }
     av_pump();
     return true;

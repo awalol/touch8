@@ -10,7 +10,7 @@ idf_component_register(SRCS
 
         INCLUDE_DIRS "./include"
         REQUIRES wt_bsp
-        PRIV_REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_spi esp_hal_lcd esp_lcd esp_psram esp_timer
+        PRIV_REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_spi esp_hal_lcd esp_lcd esp_mm esp_psram esp_timer
         WHOLE_ARCHIVE)
 
 set(TOUCH8_J79_FIRMWARE "" CACHE FILEPATH "A1706 J79 RAM firmware in SPI wire format")
