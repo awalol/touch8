@@ -4,6 +4,8 @@
 
 这个仓库是用AI进行的原理验证。ESP32-P4还是太贵了，后期打算人工移植到AC7925BE更便宜的芯片
 
+<img width="2048" height="1171" alt="image" src="https://github.com/user-attachments/assets/14582f2d-b020-4555-aba4-9e137df3b23c" />
+
 ## 硬件与环境
 
 - 带 PSRAM 的 WT9932P4X-TINY 或 WT9932P4-TINY 开发板。
