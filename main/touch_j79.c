@@ -192,7 +192,6 @@ static esp_err_t write_feature(j79_t *j79, uint8_t id, const uint8_t *data, uint
 
 esp_err_t j79_configure(j79_t *j79, j79_info_t *info)
 {
-    j79->stage = "DeviceInfo";
     for (unsigned attempt = 0; attempt < 5; ++attempt) {
         size_t length;
         if (j79_read_event(j79, &length) == ESP_OK && length != 0) {
@@ -201,6 +200,7 @@ esp_err_t j79_configure(j79_t *j79, j79_info_t *info)
         j79->delay_ms(4);
     }
 
+    j79->stage = "DeviceInfo";
     uint8_t request[COMMAND_SIZE] = {0xe2};
     esp_err_t err = command_read(j79, request, COMMAND_SIZE);
     if (err != ESP_OK) {
@@ -275,13 +275,17 @@ esp_err_t j79_read_event(j79_t *j79, size_t *length)
     uint8_t request[COMMAND_SIZE] = {0xeb, j79->sequence};
     uint8_t reply[COMMAND_SIZE];
     *length = 0;
+    j79->stage = "event length";
     finish_command(request);
     esp_err_t err = j79->exchange(request, sizeof(request), reply, false);
     if (err != ESP_OK) {
         return err;
     }
-    if (reply[0] != 0xe1 || !valid_checksum(reply, sizeof(reply))) {
+    if (reply[0] != 0xe1) {
         return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (!valid_checksum(reply, sizeof(reply))) {
+        return ESP_ERR_INVALID_CRC;
     }
     const size_t size = read_le16(reply + 1);
     if (size != 0) {
@@ -290,14 +294,17 @@ esp_err_t j79_read_event(j79_t *j79, size_t *length)
         }
         const size_t aligned = (size + J79_EVENT_HEADER_SIZE + 3) & ~(size_t)3;
         uint8_t *packet = j79->packet;
+        j79->stage = "event payload";
         err = j79->exchange(NULL, aligned, packet, false);
         if (err != ESP_OK) {
             return err;
         }
         if ((packet[0] & 0xfe) != 0xea || read_le16(packet + 2) != size ||
-            (uint8_t)checksum(packet, J79_EVENT_HEADER_SIZE) != 0 ||
-            !valid_checksum(packet + J79_EVENT_HEADER_SIZE, size)) {
+            (uint8_t)checksum(packet, J79_EVENT_HEADER_SIZE) != 0) {
             return ESP_ERR_INVALID_RESPONSE;
+        }
+        if (!valid_checksum(packet + J79_EVENT_HEADER_SIZE, size)) {
+            return ESP_ERR_INVALID_CRC;
         }
         *length = size - 2;
     }
