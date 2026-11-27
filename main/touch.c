@@ -160,6 +160,9 @@ static esp_err_t exchange(const uint8_t *tx, size_t len, uint8_t *rx, bool boot_
 static esp_err_t start_clock(void)
 {
     wait_for_cs_idle();
+    if (clock_routed) {
+        return ledc_update_duty(clock_mode, clock_channel);
+    }
     const ledc_channel_config_t config = {
         .gpio_num = TOUCH_CLKIN,
         .speed_mode = clock_mode,
