@@ -9,6 +9,7 @@
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "touch_j79.h"
@@ -28,6 +29,7 @@ enum {
     TOUCH_SPI_HZ = 125000,
     TOUCH_REF_HZ = 32768,
     SPI_CHUNK = 16384,
+    TOUCH_CS_IDLE_US = 200,
     EVENT_POLL_MS = 30,
     EVENT_RESYNC_INTERVAL = 8,
     EVENT_RESTART_MS = 2500,
@@ -46,6 +48,7 @@ static const ledc_mode_t clock_mode = LEDC_LOW_SPEED_MODE;
 static const ledc_channel_t clock_channel = LEDC_CHANNEL_0;
 static bool clock_routed;
 static spi_device_handle_t spi;
+static int64_t cs_ready_at_us;
 static uint8_t tx_buffer[J79_MAX_PACKET];
 static uint8_t rx_buffer[J79_MAX_PACKET];
 static j79_info_t info;
@@ -96,8 +99,18 @@ static esp_err_t spi_transfer(const uint8_t *tx, size_t len, uint8_t *rx)
     return spi_device_transmit(spi, &transaction);
 }
 
+static void wait_for_cs_idle(void)
+{
+    const int64_t wait_us = cs_ready_at_us - esp_timer_get_time();
+    if (wait_us > 0) {
+        esp_rom_delay_us((uint32_t)wait_us);
+    }
+}
+
 static esp_err_t exchange(const uint8_t *tx, size_t len, uint8_t *rx, bool boot_ack)
 {
+    // Let packet processing overlap the CS-high interval.
+    wait_for_cs_idle();
     if (spi != NULL) {
         ESP_RETURN_ON_ERROR(spi_device_acquire_bus(spi, portMAX_DELAY), TAG, "acquire touch SPI");
     }
@@ -136,15 +149,17 @@ static esp_err_t exchange(const uint8_t *tx, size_t len, uint8_t *rx, bool boot_
     }
     esp_rom_delay_us(4);
     gpio_set_level(TOUCH_CS, 1);
+    // Round up the deadline to account for the timer's microsecond resolution.
+    cs_ready_at_us = esp_timer_get_time() + TOUCH_CS_IDLE_US + 1;
     if (spi != NULL) {
         spi_device_release_bus(spi);
     }
-    esp_rom_delay_us(200);
     return err;
 }
 
 static esp_err_t start_clock(void)
 {
+    wait_for_cs_idle();
     const ledc_channel_config_t config = {
         .gpio_num = TOUCH_CLKIN,
         .speed_mode = clock_mode,
@@ -266,6 +281,7 @@ static esp_err_t init_irq(void)
 
 static esp_err_t reset_controller(void)
 {
+    wait_for_cs_idle();
     ESP_RETURN_ON_ERROR(hold_clock(0), TAG, "hold CLKIN low");
     gpio_set_level(TOUCH_RESET, 0);
     delay_ms(20);
@@ -423,6 +439,7 @@ static void worker(void *arg)
         } else {
             ESP_LOGW(TAG, "J79 %s failed: %s (RESET=%d IRQ=%d)", j79.stage, esp_err_to_name(err),
                      gpio_get_level(TOUCH_RESET), gpio_get_level(TOUCH_IRQ));
+            wait_for_cs_idle();
             if (strcmp(j79.stage, "ROM handshake") == 0) {
                 ESP_LOG_BUFFER_HEX_LEVEL(TAG, j79.packet, 4, ESP_LOG_WARN);
                 if (spi != NULL && use_gpio_spi() == ESP_OK) {
