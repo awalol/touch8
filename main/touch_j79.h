@@ -41,7 +41,7 @@ typedef struct {
 esp_err_t j79_boot(j79_t *j79, const uint8_t *firmware, const uint8_t *calibration);
 esp_err_t j79_configure(j79_t *j79, j79_info_t *info);
 esp_err_t j79_read_event(j79_t *j79, size_t *length);
-esp_err_t j79_resync(j79_t *j79);
+esp_err_t j79_resync(j79_t *j79, size_t *length);
 esp_err_t j79_decode_contacts(const uint8_t *payload, size_t length,
                               void (*report)(const uint8_t *, size_t));
 bool j79_get_contact(const uint8_t *fingers, size_t index, j79_contact_t *contact);

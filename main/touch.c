@@ -31,8 +31,9 @@ enum {
     SPI_CHUNK = 16384,
     TOUCH_CS_IDLE_US = 200,
     EVENT_POLL_MS = 30,
-    EVENT_RESYNC_INTERVAL = 8,
-    EVENT_RESTART_MS = 2500,
+    EVENT_RESYNC_INTERVAL = 4,
+    EVENT_RESTART_MS = 300,
+    BOOT_RETRY_MS = 2000,
 };
 
 extern const uint8_t j79_firmware[] asm("_binary_j79_firmware_bin_start");
@@ -59,6 +60,10 @@ static struct {
 
 static void delay_ms(unsigned ms)
 {
+    if (ms < portTICK_PERIOD_MS) {
+        esp_rom_delay_us(ms * 1000);
+        return;
+    }
     vTaskDelay(pdMS_TO_TICKS(ms) + 1);
 }
 
@@ -388,6 +393,17 @@ static esp_err_t start_controller(void)
     return ESP_OK;
 }
 
+static esp_err_t read_contact_event(bool recover)
+{
+    size_t length;
+    esp_err_t err = recover ? j79_resync(&j79, &length) : j79_read_event(&j79, &length);
+    if (err == ESP_OK && length != 0) {
+        j79.stage = "event report";
+        err = j79_decode_contacts(j79.packet + J79_EVENT_HEADER_SIZE, length, on_contacts);
+    }
+    return err;
+}
+
 static void read_contacts(void)
 {
     unsigned errors = 0;
@@ -395,11 +411,7 @@ static void read_contacts(void)
     while (true) {
         touch8_usb_flush_touch();
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(EVENT_POLL_MS));
-        size_t length;
-        esp_err_t err = j79_read_event(&j79, &length);
-        if (err == ESP_OK && length != 0) {
-            err = j79_decode_contacts(j79.packet + J79_EVENT_HEADER_SIZE, length, on_contacts);
-        }
+        esp_err_t err = read_contact_event(false);
         if (err == ESP_OK) {
             errors = 0;
             continue;
@@ -407,14 +419,19 @@ static void read_contacts(void)
         if (++errors == 1) {
             first_error_at = xTaskGetTickCount();
         }
+        if (errors == 1 || errors % EVENT_RESYNC_INTERVAL == 0) {
+            err = read_contact_event(true);
+            if (err == ESP_OK) {
+                ESP_LOGD(TAG, "J79 recovered after %u event errors", errors);
+                errors = 0;
+                continue;
+            }
+        }
         if (xTaskGetTickCount() - first_error_at >= pdMS_TO_TICKS(EVENT_RESTART_MS)) {
-            ESP_LOGW(TAG, "Repeated SPI event errors: %s", esp_err_to_name(err));
+            ESP_LOGW(TAG, "J79 restarting after %u SPI errors at %s: %s",
+                     errors, j79.stage, esp_err_to_name(err));
             on_contacts(NULL, 0);
             return;
-        }
-        if (errors % EVENT_RESYNC_INTERVAL == 0) {
-            err = j79_resync(&j79);
-            ESP_LOGD(TAG, "J79 event resync: %s", esp_err_to_name(err));
         }
     }
 }
@@ -439,20 +456,21 @@ static void worker(void *arg)
         err = start_controller();
         if (err == ESP_OK) {
             read_contacts();
-        } else {
-            ESP_LOGW(TAG, "J79 %s failed: %s (RESET=%d IRQ=%d)", j79.stage, esp_err_to_name(err),
-                     gpio_get_level(TOUCH_RESET), gpio_get_level(TOUCH_IRQ));
-            wait_for_cs_idle();
-            if (strcmp(j79.stage, "ROM handshake") == 0) {
-                ESP_LOG_BUFFER_HEX_LEVEL(TAG, j79.packet, 4, ESP_LOG_WARN);
-                if (spi != NULL && use_gpio_spi() == ESP_OK) {
-                    continue;
-                }
+            continue;
+        }
+
+        ESP_LOGW(TAG, "J79 %s failed: %s (RESET=%d IRQ=%d)", j79.stage, esp_err_to_name(err),
+                 gpio_get_level(TOUCH_RESET), gpio_get_level(TOUCH_IRQ));
+        wait_for_cs_idle();
+        if (strcmp(j79.stage, "ROM handshake") == 0) {
+            ESP_LOG_BUFFER_HEX_LEVEL(TAG, j79.packet, 4, ESP_LOG_WARN);
+            if (spi != NULL && use_gpio_spi() == ESP_OK) {
+                continue;
             }
         }
         gpio_set_level(TOUCH_RESET, 0);
         hold_clock(0);
-        delay_ms(2000);
+        delay_ms(BOOT_RETRY_MS);
     }
 }
 

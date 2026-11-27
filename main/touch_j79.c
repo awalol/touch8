@@ -312,15 +312,28 @@ esp_err_t j79_read_event(j79_t *j79, size_t *length)
     return ESP_OK;
 }
 
-esp_err_t j79_resync(j79_t *j79)
+esp_err_t j79_resync(j79_t *j79, size_t *length)
 {
     uint8_t wake[COMMAND_SIZE] = {0xee};
+    *length = 0;
+    j79->stage = "event wake";
     finish_command(wake);
     esp_err_t err = j79->exchange(wake, sizeof(wake), NULL, false);
+    if (err != ESP_OK) {
+        return err;
+    }
+    j79->delay_ms(2);
+
+    const uint8_t sequence = j79->sequence;
+    err = j79_read_event(j79, length);
     if (err == ESP_OK) {
-        j79->delay_ms(2);
-        // The controller may have consumed the last request before its reply was lost.
-        j79->sequence = 3 - j79->sequence;
+        return ESP_OK;
+    }
+    // The controller may already have consumed the original request.
+    j79->sequence = 3 - sequence;
+    err = j79_read_event(j79, length);
+    if (err != ESP_OK) {
+        j79->sequence = sequence;
     }
     return err;
 }
