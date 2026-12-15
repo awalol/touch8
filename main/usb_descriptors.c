@@ -10,6 +10,11 @@
 #error "Touch8 requires CONFIG_TINYUSB_HID_COUNT=1"
 #endif
 
+enum {
+    DFR_HID_INTERFACE = 0,
+    DFR_AV_INTERFACE = 1, // Matches DFRDisplayKm's 05AC:8600 MI_01 binding.
+};
+
 static const char *strings[] = {
     (char[]){0x09, 0x04}, // 0: English (US)
     "Touch8", // 1: Manufacturer
@@ -61,15 +66,15 @@ _Static_assert(sizeof(a1706_touch_descriptor) == 782, "Invalid A1706 HID descrip
 static const uint8_t config_descriptor_hs[] = {
     TUD_CONFIG_DESCRIPTOR(1, 2, 0, TOUCH8_CONFIG_LENGTH, 0, 100),
 
-    TUD_AUDIO_VIDEO_DESCRIPTOR(DFR_AV_INTERFACE, 0, DFR_BULK_OUT, DFR_BULK_IN, 512),
-    TOUCH8_DFR_HID_DESCRIPTOR(5)
+    TOUCH8_DFR_HID_DESCRIPTOR(5),
+    TUD_AUDIO_VIDEO_DESCRIPTOR(DFR_AV_INTERFACE, 0, DFR_BULK_OUT, DFR_BULK_IN, 512)
 };
 
 static const uint8_t config_descriptor_fs[] = {
     TUD_CONFIG_DESCRIPTOR(1, 2, 0, TOUCH8_CONFIG_LENGTH, 0, 100),
 
-    TUD_AUDIO_VIDEO_DESCRIPTOR(DFR_AV_INTERFACE, 0, DFR_BULK_OUT, DFR_BULK_IN, 64),
-    TOUCH8_DFR_HID_DESCRIPTOR(2)
+    TOUCH8_DFR_HID_DESCRIPTOR(2),
+    TUD_AUDIO_VIDEO_DESCRIPTOR(DFR_AV_INTERFACE, 0, DFR_BULK_OUT, DFR_BULK_IN, 64)
 };
 
 _Static_assert(sizeof(config_descriptor_hs) == TOUCH8_CONFIG_LENGTH, "Invalid HS configuration length");
@@ -97,7 +102,7 @@ static const tusb_desc_device_t device_descriptor = {
     .bMaxPacketSize0 = 64,
     .idVendor = 0x05AC,
     .idProduct = 0x8600, // T1: 0x8600 T2: 0x8302
-    .bcdDevice = 0x0102,
+    .bcdDevice = 0x0103,
     .iManufacturer = 1,
     .iProduct = 2,
     .iSerialNumber = 3,

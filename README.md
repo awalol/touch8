@@ -39,7 +39,7 @@ idf.py -B build reconfigure build
 idf.py -B build -p COM3 flash monitor
 ```
 
-将 HUSB 接到使用 Touch Bar 的主机。USB 设备使用 `05ac:8600`，提供 DFR Bulk 和触摸 HID 两个接口。启动日志中的 `Initialized 2170x60 Touch Bar panel` 和 `USB configured at ... speed` 分别对应面板初始化和主机完成 USB 配置。面板启动时会清黑，收到主机发送的画面后才会显示内容。
+将 HUSB 接到使用 Touch Bar 的主机。USB 设备使用 `05ac:8600`，接口 0（`MI_00`）为触摸 HID，接口 1（`MI_01`）为 DFR Bulk 显示。启动日志中的 `Initialized 2170x60 Touch Bar panel` 和 `USB configured at ... speed` 分别对应面板初始化和主机完成 USB 配置。面板启动时会清黑，收到主机发送的画面后才会显示内容。
 
 ## 启用 J79 触摸
 

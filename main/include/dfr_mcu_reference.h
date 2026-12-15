@@ -13,8 +13,6 @@
 #include <string.h>
 
 enum {
-    DFR_AV_INTERFACE = 0,
-    DFR_HID_INTERFACE = 1,
     DFR_BULK_OUT = 0x02,
     DFR_BULK_IN = 0x85,
     DFR_HID_IN = 0x81,
