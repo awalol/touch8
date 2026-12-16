@@ -172,7 +172,7 @@ esp_err_t touch8_display_init() {
                                               MIPI_DSI_DT_GENERIC_LONG_WRITE, &data, sizeof(data));
     }*/
 
-    /*enum { ROWS = 2170, HUE_PERIOD = 6 * 256 };
+    enum { ROWS = 2170, HUE_PERIOD = 6 * 256 };
 
     static const uint8_t rainbow[][3] = {
         {255, 0, 0}, // 红
@@ -210,7 +210,9 @@ esp_err_t touch8_display_init() {
         }
 
         phase = (phase + 12) % HUE_PERIOD;
-    }*/
+
+        vTaskDelay(1);
+    }
     return ESP_OK;
 
 err:

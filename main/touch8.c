@@ -2,7 +2,7 @@
 #include "esp_check.h"
 #include "esp_err.h"
 #include "esp_log.h"
-#include "usb_device.h"
+// #include "usb_device.h"
 #include "wt_bsp.h"
 
 static const char *TAG = "touch8";
@@ -17,7 +17,7 @@ void app_main(void) {
 
     ESP_GOTO_ON_ERROR(touch8_display_init(), err, TAG, "initialize display failed");
 
-    ESP_GOTO_ON_ERROR(touch8_usb_device_init(), err, TAG, "initialize USB device failed");
+    // ESP_GOTO_ON_ERROR(touch8_usb_device_init(), err, TAG, "initialize USB device failed");
     return;
 
 err:
