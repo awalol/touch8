@@ -43,3 +43,6 @@ dependencies.lock
 managed_components
 
 research/
+
+/sdkconfig
+/sdkconfig.old

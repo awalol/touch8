@@ -1,0 +1,8 @@
+# The test uses the DSI host directly.
+# CONFIG_WT_BSP_ENABLE_CSI is not set
+# CONFIG_WT_BSP_ENABLE_DSI is not set
+# CONFIG_WT_BSP_ENABLE_RGB is not set
+# CONFIG_WT_BSP_ENABLE_SDMMC is not set
+# CONFIG_WT_BSP_ENABLE_TOUCH is not set
+# CONFIG_WT_BSP_ENABLE_USB_DEVICE_CDC is not set
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
