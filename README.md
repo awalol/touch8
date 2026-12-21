@@ -15,7 +15,7 @@
 
 | 板卡 | ESP32-P4 版本 | 项目预设 |
 | --- | --- | --- |
-| WT9932P4X-TINY（当前默认） | v3.x（最低 v3.1） | `sdkconfig.wt9932p4x_tiny` |
+| WT9932P4X-TINY（当前默认） | v3.x（最低 v3.0） | `sdkconfig.wt9932p4x_tiny` |
 | WT9932P4-TINY | v1.x（最低 v1.0） | `sdkconfig.wt9932p4_tiny` |
 
 ## 构建与烧录
@@ -40,6 +40,14 @@ idf.py -B build -p COM3 flash monitor
 ```
 
 将 HUSB 接到使用 Touch Bar 的主机。USB 设备使用 `05ac:8600`，接口 0（`MI_00`）为触摸 HID，接口 1（`MI_01`）为 DFR Bulk 显示。启动日志中的 `Initialized 2170x60 Touch Bar panel` 和 `USB configured at ... speed` 分别对应面板初始化和主机完成 USB 配置。面板启动时会清黑，收到主机发送的画面后才会显示内容。
+
+### 配置与分支切换
+
+AIPOC 使用 `build/sdkconfig.aipoc` 保存本地 menuconfig 选项。master 的彩虹测试使用 `build/sdkconfig`。两个分支复用同一构建目录，切换后运行 `idf.py -B build reconfigure build`，确保重新解析组件依赖和板卡配置。
+
+项目默认值在 `sdkconfig.defaults` 中。需要共享 menuconfig 改动时，把对应选项写入该文件并提交。芯片版本由板卡预设和 `sdkconfig.board` 管理。已有本地配置会覆盖默认值，需要恢复默认时先将 `build/sdkconfig.aipoc` 改名备份，再重新配置。
+
+默认启用 PSRAM 和一个 TinyUSB HID 接口，关闭 WT BSP 的 USB CDC 虚拟串口。HUSB 上的触摸和显示由应用提供，FUSB 仍用于烧录和日志。
 
 ## 启用 J79 触摸
 

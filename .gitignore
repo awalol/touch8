@@ -45,3 +45,6 @@ managed_components
 research/
 
 /firmware/a1706.bin
+
+/sdkconfig
+/sdkconfig.old

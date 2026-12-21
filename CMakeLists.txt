@@ -4,6 +4,10 @@ cmake_minimum_required(VERSION 3.22)
 
 set(EXTRA_COMPONENT_DIRS "components")
 
+# Keep AIPOC menuconfig choices separate from the rainbow test in the same build tree.
+if(NOT SDKCONFIG OR SDKCONFIG STREQUAL "${CMAKE_BINARY_DIR}/sdkconfig")
+    set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig.aipoc")
+endif()
 include("components/wt_bsp/tools/wt_bsp_project.cmake")
 wt_bsp_apply_sdkconfig_defaults()
 
