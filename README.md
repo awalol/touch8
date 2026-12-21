@@ -43,7 +43,7 @@ idf.py -B build -p COM3 flash monitor
 
 ### 配置与分支切换
 
-AIPOC 使用 `build/sdkconfig.aipoc` 保存本地 menuconfig 选项。master 的彩虹测试使用 `build/sdkconfig`。两个分支复用同一构建目录，切换后运行 `idf.py -B build reconfigure build`，确保重新解析组件依赖和板卡配置。
+AIPOC 使用 `build/sdkconfig.aipoc` 保存本地 menuconfig 选项。`display-test` 的彩虹测试使用 `build/sdkconfig`。两个分支复用同一构建目录，切换后运行 `idf.py -B build reconfigure build`，确保重新解析组件依赖和板卡配置。
 
 项目默认值在 `sdkconfig.defaults` 中。需要共享 menuconfig 改动时，把对应选项写入该文件并提交。芯片版本由板卡预设和 `sdkconfig.board` 管理。已有本地配置会覆盖默认值，需要恢复默认时先将 `build/sdkconfig.aipoc` 改名备份，再重新配置。
 
