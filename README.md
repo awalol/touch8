@@ -2,7 +2,7 @@
 
 使用 ESP32-P4 对 TouchBar 屏幕进行驱动，并模拟出USB设备
 
-这个仓库是用AI进行的原理验证。ESP32-P4还是太贵了，后期打算人工移植到AC7925BE更便宜的芯片
+这个仓库是用AI进行的原理验证。ESP32-P4还是太贵了，后期打算人工移植到AC7923AE更便宜的芯片
 
 <img width="2048" height="1171" alt="image" src="https://github.com/user-attachments/assets/14582f2d-b020-4555-aba4-9e137df3b23c" />
 
